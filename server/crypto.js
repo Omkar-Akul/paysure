@@ -43,20 +43,41 @@ function ensureMasterKey() {
 
 const MASTER_KEY = ensureMasterKey();
 
-const AUTHORITY_FILE = path.join(DATA_DIR, '.authority.json');
-function ensureAuthorityKeys() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  if (fs.existsSync(AUTHORITY_FILE)) {
-    return JSON.parse(fs.readFileSync(AUTHORITY_FILE, 'utf8'));
+let authorityKeys = null;
+
+export async function initAuthorityKeys(db) {
+  if (authorityKeys) return authorityKeys;
+
+  const existing = await db.get(
+    "SELECT value FROM system_config WHERE key = 'authority_keys'"
+  );
+  if (existing?.value) {
+    authorityKeys = JSON.parse(existing.value);
+    return authorityKeys;
   }
+
+  // Migrate from legacy disk file if present
+  const legacyFile = path.join(DATA_DIR, '.authority.json');
+  if (fs.existsSync(legacyFile)) {
+    authorityKeys = JSON.parse(fs.readFileSync(legacyFile, 'utf8'));
+    await db.run(
+      "INSERT OR REPLACE INTO system_config (key, value) VALUES ('authority_keys', ?)",
+      JSON.stringify(authorityKeys)
+    );
+    return authorityKeys;
+  }
+
   const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519', {
     publicKeyEncoding: { type: 'spki', format: 'pem' },
     privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
   });
   const encryptedPrivateKey = encryptSecret(privateKey);
-  const data = { publicKey, encryptedPrivateKey };
-  fs.writeFileSync(AUTHORITY_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
-  return data;
+  authorityKeys = { publicKey, encryptedPrivateKey };
+  await db.run(
+    "INSERT OR REPLACE INTO system_config (key, value) VALUES ('authority_keys', ?)",
+    JSON.stringify(authorityKeys)
+  );
+  return authorityKeys;
 }
 
 export function encryptSecret(plaintext) {
@@ -82,10 +103,9 @@ export function decryptSecret(payload) {
   return decrypted.toString('utf8');
 }
 
-const AUTHORITY = ensureAuthorityKeys();
-
 export function getAuthorityPublicKey() {
-  return AUTHORITY.publicKey;
+  if (!authorityKeys) throw new Error('Authority keys not initialized');
+  return authorityKeys.publicKey;
 }
 
 export function hashSecret(value) {
@@ -153,11 +173,13 @@ export function verifyPayloadSignature(payloadString, signatureHex, publicKeyPem
 }
 
 export function signAuthority(blockHash) {
-  return signPayload(blockHash, AUTHORITY.encryptedPrivateKey);
+  if (!authorityKeys) throw new Error('Authority keys not initialized');
+  return signPayload(blockHash, authorityKeys.encryptedPrivateKey);
 }
 
 export function verifyAuthority(blockHash, signatureHex) {
-  return verifyPayloadSignature(blockHash, signatureHex, AUTHORITY.publicKey);
+  if (!authorityKeys) throw new Error('Authority keys not initialized');
+  return verifyPayloadSignature(blockHash, signatureHex, authorityKeys.publicKey);
 }
 
 export function computeTxHash(txData) {

@@ -5,6 +5,7 @@ import {
   computeMerkleRoot,
   computeTxHash,
   getAuthorityPublicKey,
+  initAuthorityKeys,
   mineBlockHeader,
   signAuthority,
   signPayload,
@@ -12,21 +13,25 @@ import {
   verifyPayloadSignature,
 } from './crypto.js';
 
-export function logSecurityEvent(userId, eventType, detail, hashRef = null) {
-  db.prepare(
+export async function logSecurityEvent(userId, eventType, detail, hashRef = null, executor = db) {
+  await executor.run(
     `INSERT INTO security_events (id, user_id, event_type, detail, hash_ref, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(crypto.randomUUID(), userId || null, eventType, detail, hashRef, Date.now());
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    crypto.randomUUID(),
+    userId || null,
+    eventType,
+    detail,
+    hashRef,
+    Date.now()
+  );
 }
 
-function getLatestBlock() {
-  return db
-    .prepare('SELECT * FROM blocks ORDER BY block_index DESC LIMIT 1')
-    .get();
+async function getLatestBlock(executor = db) {
+  return executor.get('SELECT * FROM blocks ORDER BY block_index DESC LIMIT 1');
 }
 
-export function appendTransactionsBlock(txInputs) {
-  const latest = getLatestBlock();
+export async function appendTransactionsBlock(txInputs, executor = db) {
+  const latest = await getLatestBlock(executor);
   const blockIndex = latest ? latest.block_index + 1 : 0;
   const prevHash = latest ? latest.block_hash : '0'.repeat(64);
   const timestamp = Date.now();
@@ -64,10 +69,9 @@ export function appendTransactionsBlock(txInputs) {
   });
   const validatorSignature = signAuthority(blockHash);
 
-  db.prepare(
+  await executor.run(
     `INSERT INTO blocks (block_index, timestamp, prev_hash, merkle_root, nonce, block_hash, validator_signature, tx_count)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     blockIndex,
     timestamp,
     prevHash,
@@ -78,14 +82,11 @@ export function appendTransactionsBlock(txInputs) {
     preparedTxs.length
   );
 
-  const insertTxStmt = db.prepare(
-    `INSERT INTO transactions
-     (id, tx_hash, type, from_user_id, initiated_by_user_id, to_user_id, amount_paise, note, payer_message, signature, signer_public_key, block_index, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-
   for (const tx of preparedTxs) {
-    insertTxStmt.run(
+    await executor.run(
+      `INSERT INTO transactions
+       (id, tx_hash, type, from_user_id, initiated_by_user_id, to_user_id, amount_paise, note, payer_message, signature, signer_public_key, block_index, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       tx.id,
       tx.txHash,
       tx.type,
@@ -117,10 +118,8 @@ export function appendTransactionsBlock(txInputs) {
   };
 }
 
-export function verifyEntireChain() {
-  const blocks = db
-    .prepare('SELECT * FROM blocks ORDER BY block_index ASC')
-    .all();
+export async function verifyEntireChain() {
+  const blocks = await db.all('SELECT * FROM blocks ORDER BY block_index ASC');
 
   if (blocks.length === 0) {
     return {
@@ -132,10 +131,6 @@ export function verifyEntireChain() {
     };
   }
 
-  const getBlockTxs = db.prepare(
-    'SELECT * FROM transactions WHERE block_index = ? ORDER BY rowid ASC'
-  );
-
   let totalTransactions = 0;
   const checks = [];
   let allValid = true;
@@ -143,7 +138,10 @@ export function verifyEntireChain() {
 
   for (let i = 0; i < blocks.length; i++) {
     const b = blocks[i];
-    const txs = getBlockTxs.all(b.block_index);
+    const txs = await db.all(
+      'SELECT * FROM transactions WHERE block_index = ? ORDER BY rowid ASC',
+      b.block_index
+    );
     totalTransactions += txs.length;
 
     const expectedPrevHash = i === 0 ? '0'.repeat(64) : blocks[i - 1].block_hash;
@@ -220,10 +218,10 @@ export function verifyEntireChain() {
   };
 }
 
-// Seeds ONLY the cryptographic Genesis Block #0 — zero dummy users or merchants.
-export function ensureGenesisBlock() {
-  const existingBlocks = db.prepare('SELECT COUNT(*) as c FROM blocks').get().c;
-  if (existingBlocks > 0) return;
+export async function ensureGenesisBlock() {
+  await initAuthorityKeys(db);
+  const row = await db.get('SELECT COUNT(*) as c FROM blocks');
+  if (row && Number(row.c) > 0) return;
 
   const genesisTimestamp = Date.now();
   const genesisMerkle = computeMerkleRoot([]);
@@ -234,10 +232,9 @@ export function ensureGenesisBlock() {
     merkleRoot: genesisMerkle,
   });
   const genesisAuthSig = signAuthority(genesisMined.blockHash);
-  db.prepare(
+  await db.run(
     `INSERT INTO blocks (block_index, timestamp, prev_hash, merkle_root, nonce, block_hash, validator_signature, tx_count)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     0,
     genesisTimestamp,
     '0'.repeat(64),
@@ -248,7 +245,7 @@ export function ensureGenesisBlock() {
     0
   );
 
-  logSecurityEvent(
+  await logSecurityEvent(
     null,
     'GENESIS_ANCHOR',
     'PaySure Genesis Block #0 initialized with Authority Ed25519 signature',

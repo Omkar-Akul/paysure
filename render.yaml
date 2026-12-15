@@ -11,5 +11,9 @@ services:
         value: 22.16.0
       - key: GOOGLE_CLIENT_ID
         sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
       - key: PAYSURE_MASTER_KEY
         generateValue: true

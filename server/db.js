@@ -1,20 +1,115 @@
 import { DatabaseSync } from 'node:sqlite';
+import { createClient } from '@libsql/client';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const DATA_DIR = process.env.PAYSURE_DATA_DIR
-  ? path.resolve(process.env.PAYSURE_DATA_DIR)
-  : path.resolve(process.cwd(), 'data');
-fs.mkdirSync(DATA_DIR, { recursive: true });
+const TURSO_URL = (process.env.TURSO_DATABASE_URL || '').trim();
+const TURSO_TOKEN = (process.env.TURSO_AUTH_TOKEN || '').trim();
 
-const DB_PATH = path.join(DATA_DIR, 'paysure.db');
-export const db = new DatabaseSync(DB_PATH);
+let mode = 'sqlite';
+let sqliteDb = null;
+let libsqlClient = null;
 
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
+if (TURSO_URL) {
+  mode = 'turso';
+  libsqlClient = createClient({
+    url: TURSO_URL,
+    authToken: TURSO_TOKEN || undefined,
+  });
+} else {
+  const DATA_DIR = process.env.PAYSURE_DATA_DIR
+    ? path.resolve(process.env.PAYSURE_DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const DB_PATH = path.join(DATA_DIR, 'paysure.db');
+  sqliteDb = new DatabaseSync(DB_PATH);
+  sqliteDb.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+}
 
-  CREATE TABLE IF NOT EXISTS users (
+function normalizeRow(row) {
+  if (!row) return undefined;
+  const out = {};
+  for (const [k, v] of Object.entries(row)) {
+    out[k] = typeof v === 'bigint' ? Number(v) : v;
+  }
+  return out;
+}
+
+function makeLibsqlExecutor(target) {
+  return {
+    async get(sql, ...params) {
+      const res = await target.execute({ sql, args: params });
+      return normalizeRow(res.rows[0]);
+    },
+    async all(sql, ...params) {
+      const res = await target.execute({ sql, args: params });
+      return res.rows.map(normalizeRow);
+    },
+    async run(sql, ...params) {
+      return target.execute({ sql, args: params });
+    },
+  };
+}
+
+function makeSqliteExecutor(target) {
+  return {
+    async get(sql, ...params) {
+      return normalizeRow(target.prepare(sql).get(...params));
+    },
+    async all(sql, ...params) {
+      return target.prepare(sql).all(...params).map(normalizeRow);
+    },
+    async run(sql, ...params) {
+      return target.prepare(sql).run(...params);
+    },
+  };
+}
+
+export const db =
+  mode === 'turso' ? makeLibsqlExecutor(libsqlClient) : makeSqliteExecutor(sqliteDb);
+
+export function getDbMode() {
+  return mode;
+}
+
+export async function withTransaction(fn) {
+  if (mode === 'turso') {
+    const t = await libsqlClient.transaction('write');
+    try {
+      const result = await fn(makeLibsqlExecutor(t));
+      await t.commit();
+      return result;
+    } catch (err) {
+      try {
+        await t.rollback();
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  sqliteDb.exec('BEGIN IMMEDIATE');
+  try {
+    const result = await fn(makeSqliteExecutor(sqliteDb));
+    sqliteDb.exec('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      sqliteDb.exec('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    throw err;
+  }
+}
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS system_config (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     email TEXT NOT NULL UNIQUE,
@@ -41,9 +136,8 @@ db.exec(`
     encrypted_private_key TEXT NOT NULL,
     avatar_color TEXT NOT NULL DEFAULT '#5f259f',
     created_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     token_hash TEXT NOT NULL UNIQUE,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -52,9 +146,8 @@ db.exec(`
     expires_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
     last_seen_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS bank_accounts (
+  )`,
+  `CREATE TABLE IF NOT EXISTS bank_accounts (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     bank_name TEXT NOT NULL,
@@ -65,9 +158,8 @@ db.exec(`
     is_primary INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     UNIQUE(user_id, account_hash)
-  );
-
-  CREATE TABLE IF NOT EXISTS trusted_connections (
+  )`,
+  `CREATE TABLE IF NOT EXISTS trusted_connections (
     id TEXT PRIMARY KEY,
     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -77,9 +169,8 @@ db.exec(`
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     UNIQUE(requester_id, recipient_id)
-  );
-
-  CREATE TABLE IF NOT EXISTS payment_requests (
+  )`,
+  `CREATE TABLE IF NOT EXISTS payment_requests (
     id TEXT PRIMARY KEY,
     requester_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     payer_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -95,9 +186,8 @@ db.exec(`
     block_index INTEGER,
     created_at INTEGER NOT NULL,
     resolved_at INTEGER
-  );
-
-  CREATE TABLE IF NOT EXISTS blocks (
+  )`,
+  `CREATE TABLE IF NOT EXISTS blocks (
     block_index INTEGER PRIMARY KEY,
     timestamp INTEGER NOT NULL,
     prev_hash TEXT NOT NULL,
@@ -106,9 +196,8 @@ db.exec(`
     block_hash TEXT NOT NULL UNIQUE,
     validator_signature TEXT NOT NULL,
     tx_count INTEGER NOT NULL DEFAULT 0
-  );
-
-  CREATE TABLE IF NOT EXISTS transactions (
+  )`,
+  `CREATE TABLE IF NOT EXISTS transactions (
     id TEXT PRIMARY KEY,
     tx_hash TEXT NOT NULL UNIQUE,
     type TEXT NOT NULL CHECK(type IN ('DIRECT_PAY', 'DELEGATED_PAY', 'P2P_UPI', 'BANK_DEPOSIT', 'BANK_WITHDRAWAL')),
@@ -122,50 +211,37 @@ db.exec(`
     signer_public_key TEXT NOT NULL,
     block_index INTEGER NOT NULL REFERENCES blocks(block_index),
     created_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS security_events (
+  )`,
+  `CREATE TABLE IF NOT EXISTS security_events (
     id TEXT PRIMARY KEY,
     user_id TEXT,
     event_type TEXT NOT NULL,
     detail TEXT NOT NULL,
     hash_ref TEXT,
     created_at INTEGER NOT NULL
-  );
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tx_from ON transactions(from_user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tx_to ON transactions(to_user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tx_init ON transactions(initiated_by_user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_index)`,
+  `CREATE INDEX IF NOT EXISTS idx_req_payer ON payment_requests(payer_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_req_req ON payment_requests(requester_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_conn_users ON trusted_connections(requester_id, recipient_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_bank_user ON bank_accounts(user_id)`,
+];
 
-  CREATE INDEX IF NOT EXISTS idx_tx_from ON transactions(from_user_id);
-  CREATE INDEX IF NOT EXISTS idx_tx_to ON transactions(to_user_id);
-  CREATE INDEX IF NOT EXISTS idx_tx_init ON transactions(initiated_by_user_id);
-  CREATE INDEX IF NOT EXISTS idx_tx_block ON transactions(block_index);
-  CREATE INDEX IF NOT EXISTS idx_req_payer ON payment_requests(payer_id, status);
-  CREATE INDEX IF NOT EXISTS idx_req_req ON payment_requests(requester_id, status);
-  CREATE INDEX IF NOT EXISTS idx_conn_users ON trusted_connections(requester_id, recipient_id);
-  CREATE INDEX IF NOT EXISTS idx_bank_user ON bank_accounts(user_id);
-`);
-
-export function withTransaction(fn) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback error
-    }
-    throw err;
+export async function initDb() {
+  for (const stmt of SCHEMA_STATEMENTS) {
+    await db.run(stmt);
   }
 }
 
-export function sanitizeUser(row) {
+export async function sanitizeUser(row, executor = db) {
   if (!row) return null;
-  const banks = db
-    .prepare(
-      'SELECT id, bank_name, holder_name, ifsc, account_last4, is_primary, created_at FROM bank_accounts WHERE user_id = ? ORDER BY is_primary DESC, created_at DESC'
-    )
-    .all(row.id);
+  const banks = await executor.all(
+    'SELECT id, bank_name, holder_name, ifsc, account_last4, is_primary, created_at FROM bank_accounts WHERE user_id = ? ORDER BY is_primary DESC, created_at DESC',
+    row.id
+  );
 
   return {
     id: row.id,

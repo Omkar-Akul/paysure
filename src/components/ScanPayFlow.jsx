@@ -36,8 +36,12 @@ export default function ScanPayFlow({
   // 'choose' | 'pin' | 'forward' | 'waiting' | 'success' | 'rejected'
   const [stage, setStage] = useState(activeOutgoingRequest ? 'waiting' : 'choose');
   const [pin, setPin] = useState('');
+  const merchant = verifiedQr?.merchant || activeOutgoingRequest?.merchant;
+  const eligibleConnections = (acceptedConnections || []).filter(
+    (c) => c.peer?.id !== merchant?.id
+  );
   const [selectedPeerId, setSelectedPeerId] = useState(
-    acceptedConnections?.[0]?.peer?.id || ''
+    eligibleConnections[0]?.peer?.id || ''
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -77,12 +81,14 @@ export default function ScanPayFlow({
   }, [activeOutgoingRequest]);
 
   useEffect(() => {
-    if (!selectedPeerId && acceptedConnections?.length > 0) {
-      setSelectedPeerId(acceptedConnections[0].peer.id);
+    if (
+      (!selectedPeerId || !eligibleConnections.some((c) => c.peer.id === selectedPeerId)) &&
+      eligibleConnections.length > 0
+    ) {
+      setSelectedPeerId(eligibleConnections[0].peer.id);
     }
-  }, [acceptedConnections, selectedPeerId]);
+  }, [acceptedConnections, merchant?.id, selectedPeerId]);
 
-  const merchant = verifiedQr?.merchant || activeOutgoingRequest?.merchant;
   const numericAmount = Number(amount);
   const isAmountValid = Number.isFinite(numericAmount) && numericAmount >= 1 && numericAmount <= 100000;
 
@@ -295,36 +301,34 @@ export default function ScanPayFlow({
                   </span>
                 </button>
 
-                {(!merchant?.role || merchant.role === 'merchant') && (
-                  <button
-                    type="button"
-                    disabled={!isAmountValid}
-                    onClick={() => {
-                      setError('');
-                      setStage('forward');
-                    }}
-                    className="w-full flex items-center justify-between p-4 rounded-2xl border-2 border-purple-200 bg-purple-50/70 hover:bg-purple-50 hover:border-[#5f259f] disabled:opacity-40 transition text-left"
-                  >
-                    <div className="flex items-center gap-3">
-                      <div className="p-2.5 rounded-xl bg-purple-200/70 text-[#5f259f]">
-                        <Forward className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <p className="font-bold text-sm text-slate-900">
-                          Forward to Trusted User
-                        </p>
-                        <p className="text-xs text-slate-600">
-                          {acceptedConnections.length > 0
-                            ? `${acceptedConnections.length} mutually accepted connection${acceptedConnections.length > 1 ? 's' : ''} ready`
-                            : 'Requires mutual payment-sharing acceptance'}
-                        </p>
-                      </div>
+                <button
+                  type="button"
+                  disabled={!isAmountValid}
+                  onClick={() => {
+                    setError('');
+                    setStage('forward');
+                  }}
+                  className="w-full flex items-center justify-between p-4 rounded-2xl border-2 border-purple-200 bg-purple-50/70 hover:bg-purple-50 hover:border-[#5f259f] disabled:opacity-40 transition text-left"
+                >
+                  <div className="flex items-center gap-3">
+                    <div className="p-2.5 rounded-xl bg-purple-200/70 text-[#5f259f]">
+                      <Forward className="w-5 h-5" />
                     </div>
-                    <span className="text-xs font-bold text-[#5f259f] bg-white px-3 py-1.5 rounded-xl border border-purple-200">
-                      Request
-                    </span>
-                  </button>
-                )}
+                    <div>
+                      <p className="font-bold text-sm text-slate-900">
+                        Send to Trusted Person
+                      </p>
+                      <p className="text-xs text-slate-600">
+                        {eligibleConnections.length > 0
+                          ? `Pick from ${eligibleConnections.length} trusted contact${eligibleConnections.length > 1 ? 's' : ''} to pay on your behalf`
+                          : 'Requires mutual acceptance in Trusted tab'}
+                      </p>
+                    </div>
+                  </div>
+                  <span className="text-xs font-bold text-[#5f259f] bg-white px-3 py-1.5 rounded-xl border border-purple-200">
+                    Select
+                  </span>
+                </button>
               </div>
             </div>
           )}
@@ -385,15 +389,15 @@ export default function ScanPayFlow({
                 <Sparkles className="w-5 h-5 text-indigo-600" />
               </div>
 
-              {acceptedConnections.length === 0 ? (
+              {eligibleConnections.length === 0 ? (
                 <div className="p-5 rounded-2xl bg-amber-50 border border-amber-200 text-center space-y-3">
                   <Users className="w-9 h-9 text-amber-600 mx-auto" />
                   <div>
                     <p className="font-bold text-sm text-slate-900">
-                      No Mutually Accepted Trusted Users Yet
+                      No Eligible Mutually Trusted Contacts
                     </p>
                     <p className="text-xs text-slate-600 mt-1">
-                      For utmost security, you can only forward payments to users who have mutually accepted payment sharing with you.
+                      Invite someone in the Trusted tab and make sure they tap <strong>Accept Mutual Sharing</strong> on their phone. (Also you cannot forward a bill to the recipient themselves.)
                     </p>
                   </div>
                   <button
@@ -404,17 +408,17 @@ export default function ScanPayFlow({
                     }}
                     className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700"
                   >
-                    Connect Trusted Users Now
+                    Open Trusted Circle
                   </button>
                 </div>
               ) : (
                 <>
                   <div>
                     <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
-                      Select Mutually Trusted Contact
+                      Select Trusted Person to Pay on Your Behalf
                     </label>
                     <div className="space-y-2 max-h-48 overflow-y-auto">
-                      {acceptedConnections.map((conn) => {
+                      {eligibleConnections.map((conn) => {
                         const selected = selectedPeerId === conn.peer.id;
                         return (
                           <button
