@@ -75,10 +75,16 @@ export default function App() {
   const [bankTxPin, setBankTxPin] = useState('');
   const [bankTxError, setBankTxError] = useState('');
   const [bankTxBusy, setBankTxBusy] = useState(false);
+  const [depositMethod, setDepositMethod] = useState('bank'); // 'stripe' | 'paypal' | 'bank'
+  const [pendingReturnVerify, setPendingReturnVerify] = useState(null); // { kind: 'stripe' | 'paypal', id: string }
+  const [returnPin, setReturnPin] = useState('');
+  const [returnErr, setReturnErr] = useState('');
+  const [returnBusy, setReturnBusy] = useState(false);
   const [gatewayConfig, setGatewayConfig] = useState({
-    razorpayEnabled: false,
-    keyId: null,
-    isTestMode: true,
+    stripeEnabled: false,
+    stripeTestMode: true,
+    paypalEnabled: false,
+    paypalMode: 'sandbox',
   });
 
   // Live alerts & PWA
@@ -101,7 +107,10 @@ export default function App() {
         apiFetch('/api/connections'),
         apiFetch('/api/payments/requests'),
         apiFetch('/api/transactions'),
-        apiFetch('/api/payments/gateway/config').catch(() => ({ razorpayEnabled: false })),
+        apiFetch('/api/payments/gateway/config').catch(() => ({
+          stripeEnabled: false,
+          paypalEnabled: false,
+        })),
       ]);
       setUser(meRes.user);
       setConnections(connRes);
@@ -260,15 +269,63 @@ export default function App() {
     }
   }
 
-  function loadRazorpayScript() {
-    return new Promise((resolve) => {
-      if (window.Razorpay) return resolve(true);
-      const script = document.createElement('script');
-      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      script.onload = () => resolve(true);
-      script.onerror = () => resolve(false);
-      document.body.appendChild(script);
-    });
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const stripeSid = params.get('stripe_session_id');
+    const ppOrder = params.get('paypal_order');
+    const ppToken = params.get('token');
+    const cancelled = params.get('gateway_cancelled');
+
+    if (stripeSid) {
+      setPendingReturnVerify({ kind: 'stripe', id: stripeSid });
+      window.history.replaceState({}, '', '/');
+    } else if (ppOrder && ppToken) {
+      setPendingReturnVerify({ kind: 'paypal', id: ppToken });
+      window.history.replaceState({}, '', '/');
+    } else if (cancelled) {
+      window.history.replaceState({}, '', '/');
+      setLiveToast({
+        kind: 'reject',
+        title: 'Checkout Cancelled',
+        body: 'No funds were added to your wallet.',
+      });
+    }
+  }, []);
+
+  async function handleGatewayReturnVerify(e) {
+    e.preventDefault();
+    if (!pendingReturnVerify) return;
+    setReturnErr('');
+    setReturnBusy(true);
+    try {
+      const endpoint =
+        pendingReturnVerify.kind === 'stripe'
+          ? '/api/payments/stripe/verify'
+          : '/api/payments/paypal/capture';
+      const body =
+        pendingReturnVerify.kind === 'stripe'
+          ? { sessionId: pendingReturnVerify.id, pin: returnPin }
+          : { orderId: pendingReturnVerify.id, pin: returnPin };
+
+      const res = await apiFetch(endpoint, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      setUser(res.user);
+      setPendingReturnVerify(null);
+      setReturnPin('');
+      playChime('success');
+      setLiveToast({
+        kind: 'success',
+        title: `${pendingReturnVerify.kind === 'stripe' ? 'Stripe' : 'PayPal'} Deposit Verified!`,
+        body: `Added ${formatINR(res.transaction.amountPaise)} to your PaySure Wallet`,
+      });
+      refreshData();
+    } catch (err) {
+      setReturnErr(err.message);
+    } finally {
+      setReturnBusy(false);
+    }
   }
 
   async function handleBankTransaction(e) {
@@ -276,62 +333,21 @@ export default function App() {
     setBankTxError('');
     setBankTxBusy(true);
     try {
-      if (bankTxModal === 'deposit' && gatewayConfig.razorpayEnabled) {
-        const loaded = await loadRazorpayScript();
-        if (!loaded) {
-          throw new Error('Could not load Razorpay Checkout script');
-        }
-        const order = await apiFetch('/api/payments/gateway/order', {
+      if (bankTxModal === 'deposit' && depositMethod === 'stripe') {
+        const res = await apiFetch('/api/payments/stripe/session', {
           method: 'POST',
           body: JSON.stringify({ amountRupees: Number(bankTxAmount) }),
         });
+        window.location.href = res.url;
+        return;
+      }
 
-        await new Promise((resolve, reject) => {
-          const rzp = new window.Razorpay({
-            key: order.keyId,
-            amount: order.amountPaise,
-            currency: order.currency,
-            name: 'PaySure Wallet',
-            description: 'Add Funds via Razorpay',
-            order_id: order.orderId,
-            prefill: {
-              name: user.name,
-              email: user.email,
-              contact: user.phone,
-            },
-            theme: { color: '#5f259f' },
-            handler: async (response) => {
-              try {
-                const verified = await apiFetch('/api/payments/gateway/verify', {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    razorpay_order_id: response.razorpay_order_id,
-                    razorpay_payment_id: response.razorpay_payment_id,
-                    razorpay_signature: response.razorpay_signature,
-                    pin: bankTxPin,
-                  }),
-                });
-                setUser(verified.user);
-                setBankTxModal(null);
-                setBankTxPin('');
-                playChime('success');
-                setLiveToast({
-                  kind: 'success',
-                  title: 'Razorpay Deposit Verified',
-                  body: `Added ${formatINR(verified.transaction.amountPaise)} to your PaySure Wallet`,
-                });
-                refreshData();
-                resolve();
-              } catch (err) {
-                reject(err);
-              }
-            },
-            modal: {
-              ondismiss: () => reject(new Error('Razorpay checkout closed before completion')),
-            },
-          });
-          rzp.open();
+      if (bankTxModal === 'deposit' && depositMethod === 'paypal') {
+        const res = await apiFetch('/api/payments/paypal/order', {
+          method: 'POST',
+          body: JSON.stringify({ amountRupees: Number(bankTxAmount) }),
         });
+        window.location.href = res.approveUrl;
         return;
       }
 
@@ -418,7 +434,8 @@ export default function App() {
       ];
 
   function openBankModal(kind) {
-    const needsLinkedBank = kind === 'withdraw' || !gatewayConfig.razorpayEnabled;
+    const hasGateway = gatewayConfig.stripeEnabled || gatewayConfig.paypalEnabled;
+    const needsLinkedBank = kind === 'withdraw' || !hasGateway;
     if (needsLinkedBank && (!user.bankAccounts || user.bankAccounts.length === 0)) {
       setTab('security');
       setLiveToast({
@@ -427,6 +444,13 @@ export default function App() {
         body: 'Select your bank & location in Security & Banks to auto-fill your real RBI IFSC.',
       });
       return;
+    }
+    if (kind === 'deposit') {
+      if (gatewayConfig.stripeEnabled) setDepositMethod('stripe');
+      else if (gatewayConfig.paypalEnabled) setDepositMethod('paypal');
+      else setDepositMethod('bank');
+    } else {
+      setDepositMethod('bank');
     }
     setBankTxBankId(user.bankAccounts?.[0]?.id || '');
     setBankTxError('');
@@ -1346,11 +1370,56 @@ export default function App() {
               </div>
             )}
             <form onSubmit={handleBankTransaction} className="space-y-3.5">
-              {bankTxModal === 'deposit' && gatewayConfig.razorpayEnabled ? (
-                <div className="p-3 rounded-2xl bg-purple-50 border border-purple-200 text-xs text-[#5f259f] font-semibold">
-                  Razorpay {gatewayConfig.isTestMode ? 'Test Mode (₹0 Real Money)' : 'Gateway'} active — supports UPI, QR, Netbanking &amp; Cards with HMAC-SHA256 verification.
+              {bankTxModal === 'deposit' && (gatewayConfig.stripeEnabled || gatewayConfig.paypalEnabled) && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1.5">
+                    Select Payment Method
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {gatewayConfig.stripeEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => setDepositMethod('stripe')}
+                        className={`p-2.5 rounded-xl border-2 text-xs font-bold text-left ${
+                          depositMethod === 'stripe'
+                            ? 'border-[#5f259f] bg-purple-50 text-[#5f259f]'
+                            : 'border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        Stripe {gatewayConfig.stripeTestMode ? 'Sandbox' : 'Live'}
+                      </button>
+                    )}
+                    {gatewayConfig.paypalEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => setDepositMethod('paypal')}
+                        className={`p-2.5 rounded-xl border-2 text-xs font-bold text-left ${
+                          depositMethod === 'paypal'
+                            ? 'border-[#5f259f] bg-purple-50 text-[#5f259f]'
+                            : 'border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        PayPal {gatewayConfig.paypalMode === 'sandbox' ? 'Sandbox' : 'Live'}
+                      </button>
+                    )}
+                    {(user.bankAccounts || []).length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setDepositMethod('bank')}
+                        className={`p-2.5 rounded-xl border-2 text-xs font-bold text-left ${
+                          depositMethod === 'bank'
+                            ? 'border-[#5f259f] bg-purple-50 text-[#5f259f]'
+                            : 'border-slate-200 text-slate-600'
+                        }`}
+                      >
+                        Linked Bank
+                      </button>
+                    )}
+                  </div>
                 </div>
-              ) : (
+              )}
+
+              {(bankTxModal === 'withdraw' || depositMethod === 'bank') && (
                 <div>
                   <label className="block text-xs font-bold text-slate-600 mb-1">
                     Linked Bank Account
@@ -1368,47 +1437,112 @@ export default function App() {
                   </select>
                 </div>
               )}
+
               <div>
                 <label className="block text-xs font-bold text-slate-600 mb-1">
-                  Amount (₹1 to ₹1,00,000)
+                  Amount ({depositMethod === 'stripe' && bankTxModal === 'deposit' ? '₹50 to ₹1,00,000' : '₹10 to ₹1,00,000'})
                 </label>
                 <input
                   type="number"
-                  min="1"
+                  min={depositMethod === 'stripe' && bankTxModal === 'deposit' ? '50' : '1'}
                   max="100000"
                   required
                   value={bankTxAmount}
                   onChange={(e) => setBankTxAmount(e.target.value)}
                   className="w-full rounded-2xl border border-slate-200 px-4 py-2.5 text-lg font-extrabold focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
                 />
+                {bankTxModal === 'deposit' && depositMethod === 'paypal' && (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    PayPal Sandbox charges approx. ${Math.max(0.5, Number(bankTxAmount || 0) / 85).toFixed(2)} USD (₹0 real money in Sandbox).
+                  </p>
+                )}
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
-                  Enter UPI PIN
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={6}
-                  required
-                  value={bankTxPin}
-                  onChange={(e) => setBankTxPin(e.target.value.replace(/\D/g, ''))}
-                  placeholder="••••"
-                  className="w-full text-center tracking-[0.5em] rounded-2xl border border-slate-200 px-4 py-2.5 text-lg font-bold focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
-                />
-              </div>
+
+              {(bankTxModal === 'withdraw' || depositMethod === 'bank') && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Enter UPI PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    value={bankTxPin}
+                    onChange={(e) => setBankTxPin(e.target.value.replace(/\D/g, ''))}
+                    placeholder="••••"
+                    className="w-full text-center tracking-[0.5em] rounded-2xl border border-slate-200 px-4 py-2.5 text-lg font-bold focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
+                  />
+                </div>
+              )}
+
               <button
                 type="submit"
-                disabled={bankTxBusy || bankTxPin.length < 4}
+                disabled={
+                  bankTxBusy ||
+                  ((bankTxModal === 'withdraw' || depositMethod === 'bank') && bankTxPin.length < 4)
+                }
                 className="w-full py-3 rounded-2xl bg-[#5f259f] hover:bg-purple-800 text-white font-bold text-sm disabled:opacity-50"
               >
                 {bankTxBusy
                   ? 'Processing...'
                   : bankTxModal === 'withdraw'
                     ? `Withdraw ${formatINR(Number(bankTxAmount || 0) * 100)}`
-                    : gatewayConfig.razorpayEnabled
-                      ? `Pay ${formatINR(Number(bankTxAmount || 0) * 100)} via Razorpay`
-                      : `Deposit ${formatINR(Number(bankTxAmount || 0) * 100)}`}
+                    : depositMethod === 'stripe'
+                      ? `Continue to Stripe (${formatINR(Number(bankTxAmount || 0) * 100)})`
+                      : depositMethod === 'paypal'
+                        ? `Continue to PayPal (${formatINR(Number(bankTxAmount || 0) * 100)})`
+                        : `Deposit ${formatINR(Number(bankTxAmount || 0) * 100)}`}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm UPI PIN After Stripe / PayPal Sandbox Return */}
+      {pendingReturnVerify && (
+        <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-slate-950/80 backdrop-blur-sm p-0 sm:p-4">
+          <div className="w-full sm:max-w-sm bg-white rounded-t-3xl sm:rounded-3xl shadow-2xl p-5 space-y-4 animate-pop">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-emerald-600" />
+                <h3 className="font-extrabold text-base">
+                  Finalize {pendingReturnVerify.kind === 'stripe' ? 'Stripe' : 'PayPal'} Deposit
+                </h3>
+              </div>
+              <button
+                onClick={() => setPendingReturnVerify(null)}
+                className="p-1.5 rounded-full hover:bg-slate-100"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Payment approved! Enter your PaySure UPI PIN to verify and seal this deposit into your wallet.
+            </p>
+            {returnErr && (
+              <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold">
+                {returnErr}
+              </div>
+            )}
+            <form onSubmit={handleGatewayReturnVerify} className="space-y-3">
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                autoFocus
+                required
+                value={returnPin}
+                onChange={(e) => setReturnPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="••••"
+                className="w-full text-center tracking-[0.5em] rounded-2xl border border-slate-200 px-4 py-3 text-xl font-bold focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
+              />
+              <button
+                type="submit"
+                disabled={returnBusy || returnPin.length < 4}
+                className="w-full py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm disabled:opacity-50"
+              >
+                {returnBusy ? 'Verifying & Sealing Block...' : 'Verify & Credit Wallet'}
               </button>
             </form>
           </div>

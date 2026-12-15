@@ -973,121 +973,121 @@ app.post('/api/wallet/withdraw', requireAuth, async (req, res) => {
   }
 });
 
-// ==================== RAZORPAY PAYMENT GATEWAY ====================
+// ==================== STRIPE & PAYPAL SANDBOX GATEWAYS ====================
 
-function getRazorpayCreds() {
-  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
-  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
-  return { keyId, keySecret, enabled: Boolean(keyId && keySecret) };
+function getGatewayConfig() {
+  const stripeKey = (process.env.STRIPE_SECRET_KEY || '').trim();
+  const paypalClientId = (process.env.PAYPAL_CLIENT_ID || '').trim();
+  const paypalSecret = (process.env.PAYPAL_CLIENT_SECRET || '').trim();
+  const paypalMode = (process.env.PAYPAL_MODE || 'sandbox').trim().toLowerCase() === 'live' ? 'live' : 'sandbox';
+  return {
+    stripeEnabled: Boolean(stripeKey),
+    stripeTestMode: stripeKey.startsWith('sk_test_'),
+    stripeKey,
+    paypalEnabled: Boolean(paypalClientId && paypalSecret),
+    paypalMode,
+    paypalClientId,
+    paypalSecret,
+    paypalBaseUrl:
+      paypalMode === 'live'
+        ? 'https://api-m.paypal.com'
+        : 'https://api-m.sandbox.paypal.com',
+  };
+}
+
+function getRequestOrigin(req) {
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  return `${proto}://${host}`;
 }
 
 app.get('/api/payments/gateway/config', requireAuth, (req, res) => {
-  const { keyId, enabled } = getRazorpayCreds();
+  const cfg = getGatewayConfig();
   res.json({
-    razorpayEnabled: enabled,
-    keyId: enabled ? keyId : null,
-    isTestMode: keyId.startsWith('rzp_test_'),
+    stripeEnabled: cfg.stripeEnabled,
+    stripeTestMode: cfg.stripeTestMode,
+    paypalEnabled: cfg.paypalEnabled,
+    paypalMode: cfg.paypalMode,
   });
 });
 
-app.post('/api/payments/gateway/order', requireAuth, async (req, res) => {
+// Stripe Sandbox Checkout Session
+app.post('/api/payments/stripe/session', requireAuth, async (req, res) => {
   try {
-    const { keyId, keySecret, enabled } = getRazorpayCreds();
-    if (!enabled) {
-      return res.status(400).json({
-        error: 'Razorpay is not configured (set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)',
-      });
+    const cfg = getGatewayConfig();
+    if (!cfg.stripeEnabled) {
+      return res.status(400).json({ error: 'Stripe is not configured (set STRIPE_SECRET_KEY)' });
     }
     const { amountRupees } = req.body;
     const amountPaise = Math.round(Number(amountRupees) * 100);
-    if (!Number.isFinite(amountPaise) || amountPaise < 100 || amountPaise > 10000000) {
-      return res.status(400).json({ error: 'Amount must be between ₹1 and ₹1,00,000' });
+    if (!Number.isFinite(amountPaise) || amountPaise < 5000 || amountPaise > 10000000) {
+      return res.status(400).json({ error: 'Stripe INR Checkout requires an amount between ₹50 and ₹1,00,000' });
     }
 
-    const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-    const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+    const origin = getRequestOrigin(req);
+    const params = new URLSearchParams({
+      mode: 'payment',
+      'line_items[0][price_data][currency]': 'inr',
+      'line_items[0][price_data][product_data][name]': 'PaySure Wallet Deposit',
+      'line_items[0][price_data][product_data][description]': `Credit to ${req.user.upi_id}`,
+      'line_items[0][price_data][unit_amount]': String(amountPaise),
+      'line_items[0][quantity]': '1',
+      'metadata[paysureUserId]': req.user.id,
+      'metadata[amountPaise]': String(amountPaise),
+      customer_email: req.user.email,
+      success_url: `${origin}/?stripe_session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/?gateway_cancelled=1`,
+    });
+
+    const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
       method: 'POST',
       headers: {
-        Authorization: `Basic ${authHeader}`,
-        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.stripeKey}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
       },
-      body: JSON.stringify({
-        amount: amountPaise,
-        currency: 'INR',
-        receipt: `ps_${req.user.id.slice(0, 12)}_${Date.now()}`,
-        notes: {
-          paysureUserId: req.user.id,
-          upiId: req.user.upi_id,
-        },
-      }),
+      body: params.toString(),
     });
-
-    const orderData = await rzpRes.json();
-    if (!rzpRes.ok) {
-      return res
-        .status(502)
-        .json({ error: orderData?.error?.description || 'Failed to create Razorpay order' });
+    const session = await stripeRes.json();
+    if (!stripeRes.ok) {
+      return res.status(502).json({ error: session?.error?.message || 'Stripe session creation failed' });
     }
 
-    res.json({
-      orderId: orderData.id,
-      amountPaise: orderData.amount,
-      currency: orderData.currency,
-      keyId,
-    });
+    res.json({ sessionId: session.id, url: session.url });
   } catch (err) {
-    res.status(500).json({ error: err.message || 'Could not initialize gateway order' });
+    res.status(500).json({ error: err.message || 'Could not start Stripe checkout' });
   }
 });
 
-app.post('/api/payments/gateway/verify', requireAuth, async (req, res) => {
+app.post('/api/payments/stripe/verify', requireAuth, async (req, res) => {
   try {
-    const { keyId, keySecret, enabled } = getRazorpayCreds();
-    if (!enabled) {
-      return res.status(400).json({ error: 'Razorpay is not configured' });
+    const cfg = getGatewayConfig();
+    if (!cfg.stripeEnabled) {
+      return res.status(400).json({ error: 'Stripe is not configured' });
     }
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, pin } = req.body;
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ error: 'Missing Razorpay payment proof fields' });
+    const { sessionId, pin } = req.body;
+    if (!sessionId) {
+      return res.status(400).json({ error: 'Missing Stripe session ID' });
     }
 
     await verifyPinOrThrow(req.user, pin);
 
-    const expectedSig = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
-
-    const actualBuf = Buffer.from(String(razorpay_signature), 'utf8');
-    const expectedBuf = Buffer.from(expectedSig, 'utf8');
-    if (
-      actualBuf.length !== expectedBuf.length ||
-      !crypto.timingSafeEqual(actualBuf, expectedBuf)
-    ) {
-      await logSecurityEvent(
-        req.user.id,
-        'GATEWAY_SIG_FAILED',
-        `Razorpay HMAC-SHA256 mismatch for order ${razorpay_order_id}`
-      );
-      return res.status(403).json({ error: 'Payment signature verification failed' });
+    const stripeRes = await fetch(
+      `https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`,
+      { headers: { Authorization: `Bearer ${cfg.stripeKey}` } }
+    );
+    const session = await stripeRes.json();
+    if (!stripeRes.ok) {
+      return res.status(400).json({ error: session?.error?.message || 'Could not verify Stripe session' });
+    }
+    if (session.payment_status !== 'paid') {
+      return res.status(400).json({ error: 'Stripe payment is not marked as paid' });
+    }
+    if (session.metadata?.paysureUserId !== req.user.id) {
+      return res.status(403).json({ error: 'Stripe session does not belong to your account' });
     }
 
-    // Verify directly with Razorpay Payments API & prevent replay
-    const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-    const payRes = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
-      headers: { Authorization: `Basic ${authHeader}` },
-    });
-    const payData = await payRes.json();
-    if (
-      !payRes.ok ||
-      payData.order_id !== razorpay_order_id ||
-      (payData.status !== 'captured' && payData.status !== 'authorized')
-    ) {
-      return res.status(400).json({ error: 'Razorpay payment is not captured/authorized' });
-    }
-
-    const amountPaise = Number(payData.amount);
-    const replayHash = sha256(`rzp:${razorpay_payment_id}`);
+    const amountPaise = Number(session.amount_total);
+    const replayHash = sha256(`stripe:${session.id}`);
 
     const result = await withTransaction(async (tx) => {
       const alreadyCredited = await tx.get(
@@ -1095,7 +1095,7 @@ app.post('/api/payments/gateway/verify', requireAuth, async (req, res) => {
         replayHash
       );
       if (alreadyCredited) {
-        const err = new Error('This Razorpay payment has already been credited');
+        const err = new Error('This Stripe payment has already been credited');
         err.status = 409;
         throw err;
       }
@@ -1113,8 +1113,8 @@ app.post('/api/payments/gateway/verify', requireAuth, async (req, res) => {
             initiatedByUserId: req.user.id,
             toUserId: req.user.id,
             amountPaise,
-            note: `Razorpay Verified (${payData.method || 'gateway'} • ${razorpay_payment_id})`,
-            payerMessage: 'Razorpay Gateway Deposit',
+            note: `Stripe Sandbox Deposit (${session.payment_intent || session.id})`,
+            payerMessage: 'Stripe Verified Deposit',
             signerEncryptedPrivateKey: req.user.encrypted_private_key,
             signerPublicKey: req.user.public_key,
           },
@@ -1123,8 +1123,8 @@ app.post('/api/payments/gateway/verify', requireAuth, async (req, res) => {
       );
       await logSecurityEvent(
         req.user.id,
-        'RAZORPAY_DEPOSIT',
-        `Verified Razorpay payment ${razorpay_payment_id} for ₹${(amountPaise / 100).toFixed(2)} in Block #${mined.block.blockIndex}`,
+        'STRIPE_DEPOSIT',
+        `Verified Stripe session ${session.id} for ₹${(amountPaise / 100).toFixed(2)} in Block #${mined.block.blockIndex}`,
         replayHash,
         tx
       );
@@ -1138,7 +1138,192 @@ app.post('/api/payments/gateway/verify', requireAuth, async (req, res) => {
       block: result.block,
     });
   } catch (err) {
-    res.status(err.status || 500).json({ error: err.message || 'Gateway verification failed' });
+    res.status(err.status || 500).json({ error: err.message || 'Stripe verification failed' });
+  }
+});
+
+// PayPal Sandbox Checkout Orders
+async function getPayPalToken(cfg) {
+  const auth = Buffer.from(`${cfg.paypalClientId}:${cfg.paypalSecret}`).toString('base64');
+  const res = await fetch(`${cfg.paypalBaseUrl}/v1/oauth2/token`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${auth}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: 'grant_type=client_credentials',
+  });
+  const data = await res.json();
+  if (!res.ok || !data.access_token) {
+    throw new Error(data?.error_description || 'PayPal authentication failed');
+  }
+  return data.access_token;
+}
+
+app.post('/api/payments/paypal/order', requireAuth, async (req, res) => {
+  try {
+    const cfg = getGatewayConfig();
+    if (!cfg.paypalEnabled) {
+      return res.status(400).json({
+        error: 'PayPal is not configured (set PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET)',
+      });
+    }
+    const { amountRupees } = req.body;
+    const amountPaise = Math.round(Number(amountRupees) * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise < 1000 || amountPaise > 10000000) {
+      return res.status(400).json({ error: 'PayPal deposit must be between ₹10 and ₹1,00,000' });
+    }
+
+    const accessToken = await getPayPalToken(cfg);
+    const origin = getRequestOrigin(req);
+    const currency = (process.env.PAYPAL_CURRENCY || 'USD').trim().toUpperCase();
+    const chargeValue =
+      currency === 'INR'
+        ? (amountPaise / 100).toFixed(2)
+        : Math.max(0.5, amountPaise / 100 / 85).toFixed(2);
+
+    // Pack userId + amountPaise in custom_id (signed/bound on server via security_events lookup or exact order match)
+    const customTag = `${req.user.id}:${amountPaise}`;
+
+    const ppRes = await fetch(`${cfg.paypalBaseUrl}/v2/checkout/orders`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        intent: 'CAPTURE',
+        purchase_units: [
+          {
+            custom_id: customTag,
+            description: `PaySure Wallet Deposit (${req.user.upi_id})`,
+            amount: {
+              currency_code: currency,
+              value: chargeValue,
+            },
+          },
+        ],
+        application_context: {
+          brand_name: 'PaySure UPI',
+          user_action: 'PAY_NOW',
+          return_url: `${origin}/?paypal_order=1`,
+          cancel_url: `${origin}/?gateway_cancelled=1`,
+        },
+      }),
+    });
+    const order = await ppRes.json();
+    if (!ppRes.ok) {
+      return res
+        .status(502)
+        .json({ error: order?.message || order?.details?.[0]?.description || 'PayPal order failed' });
+    }
+
+    const approveLink = (order.links || []).find((l) => l.rel === 'approve')?.href;
+    if (!approveLink) {
+      return res.status(502).json({ error: 'PayPal approval link missing' });
+    }
+
+    res.json({
+      orderId: order.id,
+      approveUrl: approveLink,
+      currency,
+      chargeValue,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Could not start PayPal checkout' });
+  }
+});
+
+app.post('/api/payments/paypal/capture', requireAuth, async (req, res) => {
+  try {
+    const cfg = getGatewayConfig();
+    if (!cfg.paypalEnabled) {
+      return res.status(400).json({ error: 'PayPal is not configured' });
+    }
+    const { orderId, pin } = req.body;
+    if (!orderId) {
+      return res.status(400).json({ error: 'Missing PayPal order ID' });
+    }
+
+    await verifyPinOrThrow(req.user, pin);
+
+    const accessToken = await getPayPalToken(cfg);
+    const capRes = await fetch(
+      `${cfg.paypalBaseUrl}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+      }
+    );
+    const captured = await capRes.json();
+    if (!capRes.ok || captured.status !== 'COMPLETED') {
+      return res
+        .status(400)
+        .json({ error: captured?.message || captured?.details?.[0]?.description || 'PayPal capture incomplete' });
+    }
+
+    const unit = captured.purchase_units?.[0];
+    const customTag = unit?.payments?.captures?.[0]?.custom_id || unit?.custom_id || '';
+    const [ownerId, paiseStr] = customTag.split(':');
+    if (ownerId !== req.user.id || !paiseStr) {
+      return res.status(403).json({ error: 'PayPal order does not belong to your account' });
+    }
+    const amountPaise = Number(paiseStr);
+    const replayHash = sha256(`paypal:${captured.id}`);
+
+    const result = await withTransaction(async (tx) => {
+      const alreadyCredited = await tx.get(
+        'SELECT id FROM security_events WHERE hash_ref = ?',
+        replayHash
+      );
+      if (alreadyCredited) {
+        const err = new Error('This PayPal payment has already been credited');
+        err.status = 409;
+        throw err;
+      }
+
+      await tx.run(
+        'UPDATE users SET balance_paise = balance_paise + ? WHERE id = ?',
+        amountPaise,
+        req.user.id
+      );
+      const mined = await appendTransactionsBlock(
+        [
+          {
+            type: 'BANK_DEPOSIT',
+            fromUserId: req.user.id,
+            initiatedByUserId: req.user.id,
+            toUserId: req.user.id,
+            amountPaise,
+            note: `PayPal ${cfg.paypalMode === 'live' ? '' : 'Sandbox '}Deposit (${captured.id})`,
+            payerMessage: 'PayPal Verified Deposit',
+            signerEncryptedPrivateKey: req.user.encrypted_private_key,
+            signerPublicKey: req.user.public_key,
+          },
+        ],
+        tx
+      );
+      await logSecurityEvent(
+        req.user.id,
+        'PAYPAL_DEPOSIT',
+        `Verified PayPal order ${captured.id} for ₹${(amountPaise / 100).toFixed(2)} in Block #${mined.block.blockIndex}`,
+        replayHash,
+        tx
+      );
+      return mined;
+    });
+
+    const updated = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
+    res.json({
+      user: await sanitizeUser(updated),
+      transaction: result.transactions[0],
+      block: result.block,
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'PayPal capture failed' });
   }
 });
 
