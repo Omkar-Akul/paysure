@@ -75,6 +75,11 @@ export default function App() {
   const [bankTxPin, setBankTxPin] = useState('');
   const [bankTxError, setBankTxError] = useState('');
   const [bankTxBusy, setBankTxBusy] = useState(false);
+  const [gatewayConfig, setGatewayConfig] = useState({
+    razorpayEnabled: false,
+    keyId: null,
+    isTestMode: true,
+  });
 
   // Live alerts & PWA
   const [liveToast, setLiveToast] = useState(null);
@@ -91,16 +96,18 @@ export default function App() {
 
   const refreshData = useCallback(async () => {
     try {
-      const [meRes, connRes, reqRes, txRes] = await Promise.all([
+      const [meRes, connRes, reqRes, txRes, gwRes] = await Promise.all([
         apiFetch('/api/auth/me'),
         apiFetch('/api/connections'),
         apiFetch('/api/payments/requests'),
         apiFetch('/api/transactions'),
+        apiFetch('/api/payments/gateway/config').catch(() => ({ razorpayEnabled: false })),
       ]);
       setUser(meRes.user);
       setConnections(connRes);
       setRequests(reqRes);
       setTransactions(txRes.transactions || []);
+      setGatewayConfig(gwRes);
 
       const firstPending = (reqRes.incoming || []).find((r) => r.status === 'PENDING');
       if (firstPending) {
@@ -253,11 +260,81 @@ export default function App() {
     }
   }
 
+  function loadRazorpayScript() {
+    return new Promise((resolve) => {
+      if (window.Razorpay) return resolve(true);
+      const script = document.createElement('script');
+      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+      document.body.appendChild(script);
+    });
+  }
+
   async function handleBankTransaction(e) {
     e.preventDefault();
     setBankTxError('');
     setBankTxBusy(true);
     try {
+      if (bankTxModal === 'deposit' && gatewayConfig.razorpayEnabled) {
+        const loaded = await loadRazorpayScript();
+        if (!loaded) {
+          throw new Error('Could not load Razorpay Checkout script');
+        }
+        const order = await apiFetch('/api/payments/gateway/order', {
+          method: 'POST',
+          body: JSON.stringify({ amountRupees: Number(bankTxAmount) }),
+        });
+
+        await new Promise((resolve, reject) => {
+          const rzp = new window.Razorpay({
+            key: order.keyId,
+            amount: order.amountPaise,
+            currency: order.currency,
+            name: 'PaySure Wallet',
+            description: 'Add Funds via Razorpay',
+            order_id: order.orderId,
+            prefill: {
+              name: user.name,
+              email: user.email,
+              contact: user.phone,
+            },
+            theme: { color: '#5f259f' },
+            handler: async (response) => {
+              try {
+                const verified = await apiFetch('/api/payments/gateway/verify', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    razorpay_order_id: response.razorpay_order_id,
+                    razorpay_payment_id: response.razorpay_payment_id,
+                    razorpay_signature: response.razorpay_signature,
+                    pin: bankTxPin,
+                  }),
+                });
+                setUser(verified.user);
+                setBankTxModal(null);
+                setBankTxPin('');
+                playChime('success');
+                setLiveToast({
+                  kind: 'success',
+                  title: 'Razorpay Deposit Verified',
+                  body: `Added ${formatINR(verified.transaction.amountPaise)} to your PaySure Wallet`,
+                });
+                refreshData();
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+            },
+            modal: {
+              ondismiss: () => reject(new Error('Razorpay checkout closed before completion')),
+            },
+          });
+          rzp.open();
+        });
+        return;
+      }
+
       const endpoint =
         bankTxModal === 'withdraw' ? '/api/wallet/withdraw' : '/api/wallet/deposit';
       const res = await apiFetch(endpoint, {
@@ -275,7 +352,7 @@ export default function App() {
       setLiveToast({
         kind: 'success',
         title: bankTxModal === 'withdraw' ? 'Bank Settlement Initiated' : 'Bank Deposit Settled',
-        body: `${formatINR(res.transaction.amountPaise)} • Block #${res.block.blockIndex}`,
+        body: `${formatINR(res.transaction.amountPaise)} • Verified`,
       });
       refreshData();
     } catch (err) {
@@ -341,16 +418,17 @@ export default function App() {
       ];
 
   function openBankModal(kind) {
-    if (!user.bankAccounts || user.bankAccounts.length === 0) {
+    const needsLinkedBank = kind === 'withdraw' || !gatewayConfig.razorpayEnabled;
+    if (needsLinkedBank && (!user.bankAccounts || user.bankAccounts.length === 0)) {
       setTab('security');
       setLiveToast({
         kind: 'reject',
         title: 'Link a Bank Account First',
-        body: 'Add your bank account (IFSC + account number) in Security & Banks before depositing.',
+        body: 'Select your bank & location in Security & Banks to auto-fill your real RBI IFSC.',
       });
       return;
     }
-    setBankTxBankId(user.bankAccounts[0].id);
+    setBankTxBankId(user.bankAccounts?.[0]?.id || '');
     setBankTxError('');
     setBankTxPin('');
     setBankTxModal(kind);
@@ -1268,22 +1346,28 @@ export default function App() {
               </div>
             )}
             <form onSubmit={handleBankTransaction} className="space-y-3.5">
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">
-                  Linked Bank Account
-                </label>
-                <select
-                  value={bankTxBankId}
-                  onChange={(e) => setBankTxBankId(e.target.value)}
-                  className="w-full rounded-2xl border border-slate-200 px-3.5 py-2.5 text-xs font-bold"
-                >
-                  {(user.bankAccounts || []).map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.bankName} (••••{b.accountLast4}) — {b.ifsc}
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {bankTxModal === 'deposit' && gatewayConfig.razorpayEnabled ? (
+                <div className="p-3 rounded-2xl bg-purple-50 border border-purple-200 text-xs text-[#5f259f] font-semibold">
+                  Razorpay {gatewayConfig.isTestMode ? 'Test Mode (₹0 Real Money)' : 'Gateway'} active — supports UPI, QR, Netbanking &amp; Cards with HMAC-SHA256 verification.
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Linked Bank Account
+                  </label>
+                  <select
+                    value={bankTxBankId}
+                    onChange={(e) => setBankTxBankId(e.target.value)}
+                    className="w-full rounded-2xl border border-slate-200 px-3.5 py-2.5 text-xs font-bold"
+                  >
+                    {(user.bankAccounts || []).map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.bankName} (••••{b.accountLast4}) — {b.ifsc}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div>
                 <label className="block text-xs font-bold text-slate-600 mb-1">
                   Amount (₹1 to ₹1,00,000)
@@ -1319,10 +1403,12 @@ export default function App() {
                 className="w-full py-3 rounded-2xl bg-[#5f259f] hover:bg-purple-800 text-white font-bold text-sm disabled:opacity-50"
               >
                 {bankTxBusy
-                  ? 'Mining Block...'
+                  ? 'Processing...'
                   : bankTxModal === 'withdraw'
                     ? `Withdraw ${formatINR(Number(bankTxAmount || 0) * 100)}`
-                    : `Deposit ${formatINR(Number(bankTxAmount || 0) * 100)}`}
+                    : gatewayConfig.razorpayEnabled
+                      ? `Pay ${formatINR(Number(bankTxAmount || 0) * 100)} via Razorpay`
+                      : `Deposit ${formatINR(Number(bankTxAmount || 0) * 100)}`}
               </button>
             </form>
           </div>

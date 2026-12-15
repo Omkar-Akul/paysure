@@ -11,6 +11,7 @@ import {
   Landmark,
   Laptop,
   Lock,
+  MapPin,
   Plus,
   QrCode,
   RefreshCw,
@@ -26,10 +27,17 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
   const [myQrPayload, setMyQrPayload] = useState('');
   const [copiedQr, setCopiedQr] = useState(false);
 
-  // Bank Linking
+  // Bank Linking + Location Auto-IFSC
+  const [directory, setDirectory] = useState({ banks: [], cities: [], branches: [] });
+  const [selectedBank, setSelectedBank] = useState('');
+  const [selectedCity, setSelectedCity] = useState('');
+  const [locating, setLocating] = useState(false);
+  const [locationLabel, setLocationLabel] = useState('');
   const [bankName, setBankName] = useState('');
   const [holderName, setHolderName] = useState(user.name);
   const [ifsc, setIfsc] = useState('');
+  const [ifscInfo, setIfscInfo] = useState(null);
+  const [ifscErr, setIfscErr] = useState('');
   const [accountNumber, setAccountNumber] = useState('');
   const [bankBusy, setBankBusy] = useState(false);
 
@@ -72,10 +80,11 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
 
   async function loadExtras() {
     try {
-      const [qrRes, sesRes, verifyRes] = await Promise.all([
+      const [qrRes, sesRes, verifyRes, dirRes] = await Promise.all([
         apiFetch('/api/qr/my-qr'),
         apiFetch('/api/auth/sessions'),
         apiFetch('/api/blockchain/verify'),
+        apiFetch('/api/banks/directory'),
       ]);
       setMyQrPayload(qrRes.payload);
       const dataUrl = await QRCode.toDataURL(qrRes.payload, {
@@ -86,6 +95,11 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
       setMyQrUrl(dataUrl);
       setSessions(sesRes.sessions || []);
       setAuditReport(verifyRes);
+      setDirectory(dirRes);
+      if (dirRes.banks?.length > 0 && !selectedBank) {
+        setSelectedBank(dirRes.banks[0]);
+        setBankName(dirRes.banks[0]);
+      }
     } catch {
       // ignore
     }
@@ -94,6 +108,95 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
   useEffect(() => {
     loadExtras();
   }, [user.id]);
+
+  // Auto-fill verified IFSC whenever selectedBank + selectedCity change
+  useEffect(() => {
+    if (!selectedBank || selectedBank === '__OTHER__') return;
+    setBankName(selectedBank);
+    const matches = directory.branches.filter(
+      (b) =>
+        b.bank === selectedBank &&
+        (!selectedCity ||
+          b.city === selectedCity ||
+          selectedCity.includes(b.city) ||
+          b.city.includes(selectedCity))
+    );
+    const picked = matches[0] || directory.branches.find((b) => b.bank === selectedBank);
+    if (picked) {
+      setIfsc(picked.ifsc);
+    }
+  }, [selectedBank, selectedCity, directory.branches]);
+
+  // Live RBI IFSC Verification whenever 11-char IFSC changes
+  useEffect(() => {
+    const clean = ifsc.trim().toUpperCase();
+    setIfscErr('');
+    if (clean.length !== 11) {
+      setIfscInfo(null);
+      return;
+    }
+    let active = true;
+    const t = setTimeout(async () => {
+      try {
+        const res = await apiFetch(`/api/banks/lookup-ifsc?ifsc=${encodeURIComponent(clean)}`);
+        if (active) {
+          setIfscInfo(res);
+          if (res.bank) setBankName(res.bank);
+        }
+      } catch (err) {
+        if (active) {
+          setIfscInfo(null);
+          setIfscErr(err.message);
+        }
+      }
+    }, 250);
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
+  }, [ifsc]);
+
+  function handleDetectLocation() {
+    if (!navigator.geolocation) {
+      showMsg('err', 'Geolocation is not supported in this browser. Pick your city from the list.');
+      return;
+    }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const geo = await apiFetch(
+            `/api/banks/reverse-geocode?lat=${pos.coords.latitude}&lon=${pos.coords.longitude}`
+          );
+          setLocationLabel(geo.display || geo.city);
+          const norm = (geo.city || '')
+            .replace('BANGALORE', 'BENGALURU')
+            .replace('BOMBAY', 'MUMBAI')
+            .replace('NEW DELHI', 'DELHI');
+          const matchedCity =
+            directory.cities.find((c) => norm.includes(c) || c.includes(norm)) || '';
+          if (matchedCity) {
+            setSelectedCity(matchedCity);
+            showMsg('ok', `Detected location: ${geo.display || matchedCity} — auto-filled nearest verified IFSC!`);
+          } else {
+            showMsg(
+              'ok',
+              `Detected ${geo.display || 'location'}. Closest verified city can be chosen from the list or type your exact IFSC.`
+            );
+          }
+        } catch {
+          showMsg('err', 'Could not resolve city name. Pick your city from the dropdown.');
+        } finally {
+          setLocating(false);
+        }
+      },
+      () => {
+        setLocating(false);
+        showMsg('err', 'Location permission denied. Select your city from the dropdown instead.');
+      },
+      { timeout: 8000 }
+    );
+  }
 
   function showMsg(type, text) {
     setFeedback({ type, text });
@@ -312,49 +415,180 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
             </div>
           )}
 
-          <form onSubmit={handleLinkBank} className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
-            <input
-              type="text"
-              required
-              value={bankName}
-              onChange={(e) => setBankName(e.target.value)}
-              placeholder="Bank Name (e.g. HDFC Bank, SBI)"
-              className="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
-            />
-            <input
-              type="text"
-              required
-              value={holderName}
-              onChange={(e) => setHolderName(e.target.value)}
-              placeholder="Account Holder Name"
-              className="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
-            />
-            <input
-              type="text"
-              required
-              maxLength={11}
-              value={ifsc}
-              onChange={(e) => setIfsc(e.target.value.toUpperCase())}
-              placeholder="IFSC Code (e.g. HDFC0001234)"
-              className="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
-            />
-            <input
-              type="text"
-              inputMode="numeric"
-              required
-              maxLength={18}
-              value={accountNumber}
-              onChange={(e) => setAccountNumber(e.target.value.replace(/\D/g, ''))}
-              placeholder="Account Number (9-18 digits)"
-              className="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
-            />
+          <form onSubmit={handleLinkBank} className="space-y-3 pt-2 border-t border-slate-100">
+            {/* Step 1: Scrollable Bank Picker */}
+            <div>
+              <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1.5">
+                1. Select Your Bank (Scrollable List)
+              </label>
+              <div className="flex gap-2 overflow-x-auto pb-2">
+                {directory.banks.map((b) => (
+                  <button
+                    key={b}
+                    type="button"
+                    onClick={() => setSelectedBank(b)}
+                    className={`px-3 py-2 rounded-xl border text-xs font-bold whitespace-nowrap transition shrink-0 ${
+                      selectedBank === b
+                        ? 'bg-[#5f259f] text-white border-[#5f259f] shadow-sm'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-purple-300'
+                    }`}
+                  >
+                    {b}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedBank('__OTHER__');
+                    setBankName('');
+                    setIfsc('');
+                  }}
+                  className={`px-3 py-2 rounded-xl border text-xs font-bold whitespace-nowrap transition shrink-0 ${
+                    selectedBank === '__OTHER__'
+                      ? 'bg-[#5f259f] text-white border-[#5f259f]'
+                      : 'bg-slate-50 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  Other Bank
+                </button>
+              </div>
+            </div>
+
+            {/* Step 2: Location Detection & City Branch Auto-Fill */}
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+              <div className="sm:col-span-5">
+                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                  2. Your City / Location
+                </label>
+                <div className="flex gap-1.5">
+                  <select
+                    value={selectedCity}
+                    onChange={(e) => setSelectedCity(e.target.value)}
+                    className="flex-1 rounded-xl border border-slate-200 px-3 py-2.5 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
+                  >
+                    <option value="">All Cities (Auto)</option>
+                    {directory.cities.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={locating}
+                    onClick={handleDetectLocation}
+                    title="Detect my city via GPS to auto-fill IFSC"
+                    className="px-3 py-2.5 rounded-xl bg-purple-100 hover:bg-purple-200 text-[#5f259f] text-xs font-bold flex items-center gap-1 shrink-0 transition"
+                  >
+                    <MapPin className={`w-3.5 h-3.5 ${locating ? 'animate-bounce' : ''}`} />
+                    {locating ? '...' : 'Locate'}
+                  </button>
+                </div>
+                {locationLabel && (
+                  <p className="text-[10px] text-emerald-700 font-semibold mt-1">
+                    Location: {locationLabel}
+                  </p>
+                )}
+              </div>
+
+              <div className="sm:col-span-7">
+                <label className="block text-[11px] font-bold uppercase text-slate-500 mb-1">
+                  Branch (Auto-Fills Real RBI IFSC)
+                </label>
+                <select
+                  value={ifsc}
+                  onChange={(e) => setIfsc(e.target.value)}
+                  disabled={selectedBank === '__OTHER__'}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2.5 text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-[#5f259f] disabled:bg-slate-100"
+                >
+                  {directory.branches
+                    .filter(
+                      (b) =>
+                        b.bank === selectedBank &&
+                        (!selectedCity ||
+                          b.city === selectedCity ||
+                          selectedCity.includes(b.city) ||
+                          b.city.includes(selectedCity))
+                    )
+                    .concat(
+                      directory.branches.filter(
+                        (b) =>
+                          b.bank === selectedBank &&
+                          selectedCity &&
+                          !(
+                            b.city === selectedCity ||
+                            selectedCity.includes(b.city) ||
+                            b.city.includes(selectedCity)
+                          )
+                      )
+                    )
+                    .map((b) => (
+                      <option key={b.ifsc} value={b.ifsc}>
+                        {b.city} — {b.branch} ({b.ifsc})
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Step 3: Live-Verified IFSC, Holder & Account Number */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {selectedBank === '__OTHER__' && (
+                <input
+                  type="text"
+                  required
+                  value={bankName}
+                  onChange={(e) => setBankName(e.target.value)}
+                  placeholder="Bank Name"
+                  className="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
+                />
+              )}
+              <div>
+                <input
+                  type="text"
+                  required
+                  maxLength={11}
+                  value={ifsc}
+                  onChange={(e) => setIfsc(e.target.value.toUpperCase())}
+                  placeholder="11-char IFSC Code (auto-filled or type)"
+                  className="w-full rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-mono uppercase focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
+                />
+                {ifscInfo && (
+                  <p className="text-[10px] text-emerald-700 font-semibold mt-1">
+                    ✓ {ifscInfo.bank} — {ifscInfo.branch}, {ifscInfo.city}
+                  </p>
+                )}
+                {ifscErr && (
+                  <p className="text-[10px] text-red-600 font-semibold mt-1">{ifscErr}</p>
+                )}
+              </div>
+              <input
+                type="text"
+                required
+                value={holderName}
+                onChange={(e) => setHolderName(e.target.value)}
+                placeholder="Account Holder Name"
+                className="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
+              />
+              <input
+                type="text"
+                inputMode="numeric"
+                required
+                maxLength={18}
+                value={accountNumber}
+                onChange={(e) => setAccountNumber(e.target.value.replace(/\D/g, ''))}
+                placeholder="Account Number (9-18 digits)"
+                className="sm:col-span-2 rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-[#5f259f]"
+              />
+            </div>
+
             <button
               type="submit"
-              disabled={bankBusy}
-              className="sm:col-span-2 py-2.5 rounded-xl bg-[#5f259f] hover:bg-purple-800 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+              disabled={bankBusy || Boolean(ifscErr)}
+              className="w-full py-2.5 rounded-xl bg-[#5f259f] hover:bg-purple-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
               <Plus className="w-4 h-4" />
-              {bankBusy ? 'Linking Bank...' : 'Link Bank Account Securely'}
+              {bankBusy ? 'Verifying with RBI & Linking...' : 'Verify IFSC & Link Bank Account'}
             </button>
           </form>
         </section>

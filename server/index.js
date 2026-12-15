@@ -26,6 +26,7 @@ import {
   logSecurityEvent,
   verifyEntireChain,
 } from './blockchain.js';
+import { VERIFIED_BRANCHES, lookupIfscLive } from './bankDirectory.js';
 
 await initDb();
 await ensureGenesisBlock();
@@ -727,23 +728,66 @@ app.delete('/api/auth/sessions/:id', requireAuth, async (req, res) => {
   res.json({ ok: true });
 });
 
-// ==================== BANK ACCOUNTS & WALLET ====================
+// ==================== BANK ACCOUNTS, IFSC & WALLET ====================
+
+app.get('/api/banks/directory', requireAuth, (req, res) => {
+  const banks = [...new Set(VERIFIED_BRANCHES.map((b) => b.bank))];
+  const cities = [...new Set(VERIFIED_BRANCHES.map((b) => b.city))].sort();
+  res.json({ banks, cities, branches: VERIFIED_BRANCHES });
+});
+
+app.get('/api/banks/lookup-ifsc', requireAuth, async (req, res) => {
+  const result = await lookupIfscLive(req.query.ifsc);
+  if (!result.valid) {
+    return res.status(404).json({ error: result.error });
+  }
+  res.json(result);
+});
+
+app.get('/api/banks/reverse-geocode', requireAuth, async (req, res) => {
+  try {
+    const lat = Number(req.query.lat);
+    const lon = Number(req.query.lon);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      return res.status(400).json({ error: 'Valid latitude and longitude required' });
+    }
+    const r = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=10`,
+      { headers: { 'User-Agent': 'PaySure-UPI-PWA/1.0' } }
+    );
+    if (!r.ok) {
+      return res.status(502).json({ error: 'Location lookup unavailable' });
+    }
+    const data = await r.json();
+    const addr = data.address || {};
+    const rawCity =
+      addr.city || addr.town || addr.state_district || addr.county || addr.suburb || '';
+    const rawState = addr.state || '';
+    res.json({
+      city: rawCity.toUpperCase(),
+      state: rawState.toUpperCase(),
+      display: [rawCity, rawState].filter(Boolean).join(', '),
+    });
+  } catch {
+    res.status(502).json({ error: 'Could not resolve location' });
+  }
+});
 
 app.post('/api/banks/link', requireAuth, async (req, res) => {
   try {
     const { bankName, holderName, ifsc, accountNumber } = req.body;
-    if (!bankName || bankName.trim().length < 2) {
-      return res.status(400).json({ error: 'Enter a valid bank name' });
-    }
     const cleanIfsc = String(ifsc || '').trim().toUpperCase();
-    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
-      return res.status(400).json({ error: 'Enter a valid 11-character IFSC code (e.g. HDFC0001234)' });
+    const ifscCheck = await lookupIfscLive(cleanIfsc);
+    if (!ifscCheck.valid) {
+      return res.status(400).json({ error: ifscCheck.error });
     }
+
     const cleanAcc = String(accountNumber || '').replace(/\s+/g, '');
     if (!/^\d{9,18}$/.test(cleanAcc)) {
       return res.status(400).json({ error: 'Bank account number must be 9 to 18 digits' });
     }
 
+    const resolvedBankName = (ifscCheck.bank || bankName || '').trim();
     const accHash = sha256(`${cleanIfsc}:${cleanAcc}`);
     const existing = await db.get(
       'SELECT id FROM bank_accounts WHERE user_id = ? AND account_hash = ?',
@@ -766,7 +810,7 @@ app.post('/api/banks/link', requireAuth, async (req, res) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       bankId,
       req.user.id,
-      bankName.trim(),
+      resolvedBankName,
       (holderName || req.user.name).trim(),
       cleanIfsc,
       cleanAcc.slice(-4),
@@ -778,12 +822,12 @@ app.post('/api/banks/link', requireAuth, async (req, res) => {
     await logSecurityEvent(
       req.user.id,
       'BANK_LINKED',
-      `Linked ${bankName.trim()} (••••${cleanAcc.slice(-4)}, IFSC ${cleanIfsc})`,
+      `Linked ${resolvedBankName} — ${ifscCheck.branch || ''} (••••${cleanAcc.slice(-4)}, IFSC ${cleanIfsc})`,
       accHash
     );
 
     const updated = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
-    res.status(201).json({ user: await sanitizeUser(updated) });
+    res.status(201).json({ user: await sanitizeUser(updated), verifiedBranch: ifscCheck });
   } catch (err) {
     res.status(500).json({ error: err.message || 'Failed to link bank account' });
   }
@@ -926,6 +970,175 @@ app.post('/api/wallet/withdraw', requireAuth, async (req, res) => {
     });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message || 'Withdrawal failed' });
+  }
+});
+
+// ==================== RAZORPAY PAYMENT GATEWAY ====================
+
+function getRazorpayCreds() {
+  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
+  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
+  return { keyId, keySecret, enabled: Boolean(keyId && keySecret) };
+}
+
+app.get('/api/payments/gateway/config', requireAuth, (req, res) => {
+  const { keyId, enabled } = getRazorpayCreds();
+  res.json({
+    razorpayEnabled: enabled,
+    keyId: enabled ? keyId : null,
+    isTestMode: keyId.startsWith('rzp_test_'),
+  });
+});
+
+app.post('/api/payments/gateway/order', requireAuth, async (req, res) => {
+  try {
+    const { keyId, keySecret, enabled } = getRazorpayCreds();
+    if (!enabled) {
+      return res.status(400).json({
+        error: 'Razorpay is not configured (set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET)',
+      });
+    }
+    const { amountRupees } = req.body;
+    const amountPaise = Math.round(Number(amountRupees) * 100);
+    if (!Number.isFinite(amountPaise) || amountPaise < 100 || amountPaise > 10000000) {
+      return res.status(400).json({ error: 'Amount must be between ₹1 and ₹1,00,000' });
+    }
+
+    const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+    const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${authHeader}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: 'INR',
+        receipt: `ps_${req.user.id.slice(0, 12)}_${Date.now()}`,
+        notes: {
+          paysureUserId: req.user.id,
+          upiId: req.user.upi_id,
+        },
+      }),
+    });
+
+    const orderData = await rzpRes.json();
+    if (!rzpRes.ok) {
+      return res
+        .status(502)
+        .json({ error: orderData?.error?.description || 'Failed to create Razorpay order' });
+    }
+
+    res.json({
+      orderId: orderData.id,
+      amountPaise: orderData.amount,
+      currency: orderData.currency,
+      keyId,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Could not initialize gateway order' });
+  }
+});
+
+app.post('/api/payments/gateway/verify', requireAuth, async (req, res) => {
+  try {
+    const { keyId, keySecret, enabled } = getRazorpayCreds();
+    if (!enabled) {
+      return res.status(400).json({ error: 'Razorpay is not configured' });
+    }
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, pin } = req.body;
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ error: 'Missing Razorpay payment proof fields' });
+    }
+
+    await verifyPinOrThrow(req.user, pin);
+
+    const expectedSig = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+
+    const actualBuf = Buffer.from(String(razorpay_signature), 'utf8');
+    const expectedBuf = Buffer.from(expectedSig, 'utf8');
+    if (
+      actualBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(actualBuf, expectedBuf)
+    ) {
+      await logSecurityEvent(
+        req.user.id,
+        'GATEWAY_SIG_FAILED',
+        `Razorpay HMAC-SHA256 mismatch for order ${razorpay_order_id}`
+      );
+      return res.status(403).json({ error: 'Payment signature verification failed' });
+    }
+
+    // Verify directly with Razorpay Payments API & prevent replay
+    const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+    const payRes = await fetch(`https://api.razorpay.com/v1/payments/${razorpay_payment_id}`, {
+      headers: { Authorization: `Basic ${authHeader}` },
+    });
+    const payData = await payRes.json();
+    if (
+      !payRes.ok ||
+      payData.order_id !== razorpay_order_id ||
+      (payData.status !== 'captured' && payData.status !== 'authorized')
+    ) {
+      return res.status(400).json({ error: 'Razorpay payment is not captured/authorized' });
+    }
+
+    const amountPaise = Number(payData.amount);
+    const replayHash = sha256(`rzp:${razorpay_payment_id}`);
+
+    const result = await withTransaction(async (tx) => {
+      const alreadyCredited = await tx.get(
+        'SELECT id FROM security_events WHERE hash_ref = ?',
+        replayHash
+      );
+      if (alreadyCredited) {
+        const err = new Error('This Razorpay payment has already been credited');
+        err.status = 409;
+        throw err;
+      }
+
+      await tx.run(
+        'UPDATE users SET balance_paise = balance_paise + ? WHERE id = ?',
+        amountPaise,
+        req.user.id
+      );
+      const mined = await appendTransactionsBlock(
+        [
+          {
+            type: 'BANK_DEPOSIT',
+            fromUserId: req.user.id,
+            initiatedByUserId: req.user.id,
+            toUserId: req.user.id,
+            amountPaise,
+            note: `Razorpay Verified (${payData.method || 'gateway'} • ${razorpay_payment_id})`,
+            payerMessage: 'Razorpay Gateway Deposit',
+            signerEncryptedPrivateKey: req.user.encrypted_private_key,
+            signerPublicKey: req.user.public_key,
+          },
+        ],
+        tx
+      );
+      await logSecurityEvent(
+        req.user.id,
+        'RAZORPAY_DEPOSIT',
+        `Verified Razorpay payment ${razorpay_payment_id} for ₹${(amountPaise / 100).toFixed(2)} in Block #${mined.block.blockIndex}`,
+        replayHash,
+        tx
+      );
+      return mined;
+    });
+
+    const updated = await db.get('SELECT * FROM users WHERE id = ?', req.user.id);
+    res.json({
+      user: await sanitizeUser(updated),
+      transaction: result.transactions[0],
+      block: result.block,
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message || 'Gateway verification failed' });
   }
 });
 
