@@ -19,12 +19,18 @@ if (fs.existsSync(ENV_PATH)) {
   }
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.PAYSURE_DATA_DIR
+  ? path.resolve(process.env.PAYSURE_DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 const KEY_FILE = path.join(DATA_DIR, '.master.key');
 
 function ensureMasterKey() {
-  if (process.env.PAYSURE_MASTER_KEY && process.env.PAYSURE_MASTER_KEY.length >= 64) {
-    return Buffer.from(process.env.PAYSURE_MASTER_KEY.slice(0, 64), 'hex');
+  const envKey = (process.env.PAYSURE_MASTER_KEY || '').trim();
+  if (envKey) {
+    if (/^[0-9a-fA-F]{64}$/.test(envKey)) {
+      return Buffer.from(envKey, 'hex');
+    }
+    return crypto.createHash('sha256').update(envKey).digest();
   }
   fs.mkdirSync(DATA_DIR, { recursive: true });
   if (fs.existsSync(KEY_FILE)) {

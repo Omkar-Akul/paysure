@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: paysure
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.16.0
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: PAYSURE_MASTER_KEY
+        generateValue: true

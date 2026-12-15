@@ -30,6 +30,7 @@ import {
 ensureGenesisBlock();
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
 
 // Security headers

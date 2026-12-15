@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "PaySure — Blockchain-Secured Delegated UPI PWA",
   "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
   "scripts": {
     "dev": "node server/index.js",
     "dev:client": "vite",

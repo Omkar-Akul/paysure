@@ -19,7 +19,7 @@ PaySure is a Progressive Web App (PWA) combining UPI payments, **mutually consen
   - **Google / Gmail Sign-In** (RS256 JWKS verification), **RFC 6238 Authenticator 2FA**, **IFSC-validated Bank Account Linking**, configurable UPI spending limits, and active session management.
 - **Merchant Portal:** Generate static or dynamic bill QR codes (downloadable PNG or signed link) and monitor real-time settlements.
 
-## Setup & Run
+## Setup & Run Locally
 
 ```bash
 npm install
@@ -27,3 +27,13 @@ cp .env.example .env   # Optional: add GOOGLE_CLIENT_ID for Google Sign-In
 npm run build
 npm start              # Runs on http://localhost:3001
 ```
+
+## Deploy to Render (Recommended for Mobile & Multi-Device Testing)
+
+PaySure includes a [`render.yaml`](./render.yaml) blueprint with Node `22.16.0`, WebSockets (`/ws`), HTTPS, and `/api/health` checks:
+
+1. Push this repository to GitHub (`main` branch).
+2. In [Render Dashboard](https://dashboard.render.com), click **New + → Blueprint** (or **Web Service**) and connect your `paysure` repo.
+3. Set `GOOGLE_CLIENT_ID` in Render's Environment Variables when prompted.
+4. Once deployed (`https://your-app.onrender.com`), add that `https://...` URL to **Google Cloud Console → Credentials → OAuth 2.0 Client ID → Authorized JavaScript origins**.
+5. *(Optional for permanent storage across restarts)* Upgrade to a disk-enabled plan, mount a persistent disk (e.g. `/var/data`), and set `PAYSURE_DATA_DIR=/var/data`.
