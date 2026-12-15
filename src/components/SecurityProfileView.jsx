@@ -3,6 +3,8 @@ import QRCode from 'qrcode';
 import {
   Building2,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   KeyRound,
@@ -11,11 +13,13 @@ import {
   Lock,
   Plus,
   QrCode,
+  RefreshCw,
   ShieldCheck,
   Sliders,
   Trash2,
 } from 'lucide-react';
-import { apiFetch, formatINR, formatTime } from '../lib/api';
+import { apiFetch, formatTime } from '../lib/api';
+import BlockchainExplorer from './BlockchainExplorer';
 
 export default function SecurityProfileView({ user, onUserUpdated }) {
   const [myQrUrl, setMyQrUrl] = useState('');
@@ -47,15 +51,31 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
   const [limitPin, setLimitPin] = useState('');
   const [limitBusy, setLimitBusy] = useState(false);
 
-  // Sessions
+  // Sessions & Tamper-proof Audit
   const [sessions, setSessions] = useState([]);
+  const [auditReport, setAuditReport] = useState(null);
+  const [auditing, setAuditing] = useState(false);
+  const [showTechProof, setShowTechProof] = useState(false);
   const [feedback, setFeedback] = useState({ type: '', text: '' });
+
+  async function runIntegrityAudit() {
+    setAuditing(true);
+    try {
+      const res = await apiFetch('/api/blockchain/verify');
+      setAuditReport(res);
+    } catch {
+      // ignore
+    } finally {
+      setAuditing(false);
+    }
+  }
 
   async function loadExtras() {
     try {
-      const [qrRes, sesRes] = await Promise.all([
+      const [qrRes, sesRes, verifyRes] = await Promise.all([
         apiFetch('/api/qr/my-qr'),
         apiFetch('/api/auth/sessions'),
+        apiFetch('/api/blockchain/verify'),
       ]);
       setMyQrPayload(qrRes.payload);
       const dataUrl = await QRCode.toDataURL(qrRes.payload, {
@@ -65,6 +85,7 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
       });
       setMyQrUrl(dataUrl);
       setSessions(sesRes.sessions || []);
+      setAuditReport(verifyRes);
     } catch {
       // ignore
     }
@@ -573,6 +594,52 @@ export default function SecurityProfileView({ user, onUserUpdated }) {
             </div>
           ))}
         </div>
+      </section>
+
+      {/* Tamper-Proof Security Audit (Human-Friendly + Optional Technical Proofs) */}
+      <section className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 rounded-2xl bg-emerald-100 text-emerald-700 shrink-0">
+              <ShieldCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-900">
+                Tamper-Proof Payment Protection
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {auditReport?.valid
+                  ? `All ${auditReport.totalTransactions} verified transactions across ${auditReport.totalBlocks} ledger blocks passed cryptographic integrity checks.`
+                  : 'Every transaction is digitally signed and hash-chained against tampering.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={auditing}
+              onClick={runIntegrityAudit}
+              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${auditing ? 'animate-spin' : ''}`} />
+              {auditing ? 'Checking...' : 'Run Security Audit'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowTechProof((v) => !v)}
+              className="px-3.5 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 flex items-center gap-1"
+            >
+              {showTechProof ? 'Hide' : 'Technical Proof'}
+              {showTechProof ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+        </div>
+
+        {showTechProof && (
+          <div className="pt-3 border-t border-slate-100">
+            <BlockchainExplorer />
+          </div>
+        )}
       </section>
     </div>
   );

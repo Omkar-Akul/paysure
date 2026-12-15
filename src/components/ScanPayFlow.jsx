@@ -579,19 +579,15 @@ export default function ScanPayFlow({
 
               <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-left text-xs space-y-2">
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Blockchain Block</span>
-                  <span className="font-bold text-slate-900">#{receipt.blockIndex}</span>
-                </div>
-                <div className="flex justify-between gap-3">
-                  <span className="text-slate-500 shrink-0">SHA-256 Tx Hash</span>
-                  <span className="font-mono text-slate-800 break-all text-right">
-                    {shortHash(receipt.txHash, 12, 10)}
+                  <span className="text-slate-500">Payment Ref</span>
+                  <span className="font-mono font-semibold text-slate-800">
+                    {shortHash(receipt.txHash, 8, 6)}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Security</span>
+                  <span className="text-slate-500">Protection</span>
                   <span className="font-semibold text-emerald-700 flex items-center gap-1">
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Ed25519 Signed & Sealed
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Cryptographically Verified
                   </span>
                 </div>
               </div>

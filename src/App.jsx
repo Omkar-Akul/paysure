@@ -6,7 +6,6 @@ import {
   AtSign,
   Bell,
   BellRing,
-  Blocks,
   CheckCircle2,
   Download,
   Eye,
@@ -32,7 +31,6 @@ import {
   notifyBrowser,
   playChime,
   setStoredToken,
-  shortHash,
 } from './lib/api';
 import AuthScreen from './components/AuthScreen';
 import QrScannerModal from './components/QrScannerModal';
@@ -40,8 +38,8 @@ import ScanPayFlow from './components/ScanPayFlow';
 import IncomingRequestPopup from './components/IncomingRequestPopup';
 import TrustedCircleView from './components/TrustedCircleView';
 import MerchantPortal from './components/MerchantPortal';
-import BlockchainExplorer from './components/BlockchainExplorer';
 import SecurityProfileView from './components/SecurityProfileView';
+import MyQrModal from './components/MyQrModal';
 
 export default function App() {
   const [user, setUser] = useState(null);
@@ -65,6 +63,7 @@ export default function App() {
   // Modals & Popups
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scannerInitialMode, setScannerInitialMode] = useState('camera');
+  const [myQrOpen, setMyQrOpen] = useState(false);
   const [verifiedQr, setVerifiedQr] = useState(null);
   const [activeOutgoingReq, setActiveOutgoingReq] = useState(null);
   const [popupRequest, setPopupRequest] = useState(null);
@@ -331,15 +330,13 @@ export default function App() {
   const navItems = isMerchant
     ? [
         { id: 'home', label: 'Merchant', icon: Store },
-        { id: 'activity', label: 'Ledger', icon: Activity },
-        { id: 'chain', label: 'Blockchain', icon: Blocks },
+        { id: 'activity', label: 'Activity', icon: Activity },
         { id: 'security', label: 'Security', icon: Landmark },
       ]
     : [
         { id: 'home', label: 'Home', icon: Home },
         { id: 'circle', label: 'Trusted', icon: Users, badge: pendingConnCount },
         { id: 'activity', label: 'Activity', icon: Activity, badge: pendingIncomingCount },
-        { id: 'chain', label: 'Chain', icon: Blocks },
         { id: 'security', label: 'Security', icon: Landmark },
       ];
 
@@ -425,15 +422,23 @@ export default function App() {
           })}
 
           {!isMerchant && (
-            <button
-              onClick={() => {
-                setScannerInitialMode('camera');
-                setScannerOpen(true);
-              }}
-              className="w-full mt-4 flex items-center justify-center gap-2 py-3.5 rounded-2xl bg-gradient-to-r from-[#5f259f] to-indigo-700 text-white font-bold text-sm shadow-lg shadow-purple-500/25 hover:opacity-95 transition"
-            >
-              <QrCode className="w-5 h-5" /> Scan &amp; Pay QR
-            </button>
+            <div className="space-y-2 mt-4">
+              <button
+                onClick={() => {
+                  setScannerInitialMode('camera');
+                  setScannerOpen(true);
+                }}
+                className="w-full flex items-center justify-center gap-2 py-3.5 rounded-2xl bg-gradient-to-r from-[#5f259f] to-indigo-700 text-white font-bold text-sm shadow-lg shadow-purple-500/25 hover:opacity-95 transition"
+              >
+                <QrCode className="w-5 h-5" /> Scan &amp; Pay QR
+              </button>
+              <button
+                onClick={() => setMyQrOpen(true)}
+                className="w-full flex items-center justify-center gap-2 py-2.5 rounded-2xl border border-purple-200 bg-purple-50/70 text-[#5f259f] font-bold text-xs hover:bg-purple-100 transition"
+              >
+                <QrCode className="w-4 h-4" /> Show My Receive QR
+              </button>
+            </div>
           )}
         </nav>
 
@@ -654,6 +659,15 @@ export default function App() {
                     <span className="text-[11px] font-semibold">Scan QR</span>
                   </button>
                   <button
+                    onClick={() => setMyQrOpen(true)}
+                    className="flex flex-col items-center gap-1.5 p-2 rounded-2xl hover:bg-white/10 transition"
+                  >
+                    <div className="w-11 h-11 rounded-2xl bg-emerald-400/25 text-emerald-200 flex items-center justify-center">
+                      <QrCode className="w-5 h-5" />
+                    </div>
+                    <span className="text-[11px] font-semibold">My QR</span>
+                  </button>
+                  <button
                     onClick={() => {
                       setScannerInitialMode('upi');
                       setScannerOpen(true);
@@ -678,15 +692,6 @@ export default function App() {
                         {pendingConnCount}
                       </span>
                     )}
-                  </button>
-                  <button
-                    onClick={() => setTab('security')}
-                    className="flex flex-col items-center gap-1.5 p-2 rounded-2xl hover:bg-white/10 transition"
-                  >
-                    <div className="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center">
-                      <Landmark className="w-5 h-5" />
-                    </div>
-                    <span className="text-[11px] font-semibold">Banks &amp; 2FA</span>
                   </button>
                 </div>
               </div>
@@ -905,9 +910,9 @@ export default function App() {
                                             ? `From ${tx.from.name}`
                                             : tx.to.name}
                                 </p>
-                                <p className="text-[11px] text-slate-500 truncate">
-                                  Block #{tx.blockIndex} • {shortHash(tx.txHash, 6, 5)} •{' '}
-                                  {formatTime(tx.createdAt)}
+                                <p className="text-[11px] text-slate-500 truncate flex items-center gap-1">
+                                  <ShieldCheck className="w-3 h-3 text-emerald-600 shrink-0" />
+                                  Verified • {formatTime(tx.createdAt)}
                                 </p>
                               </div>
                             </div>
@@ -998,7 +1003,7 @@ export default function App() {
                                 )}
                                 <p className="text-[10px] text-slate-400">
                                   {formatTime(req.createdAt)}
-                                  {req.txHash && ` • Block #${req.blockIndex} • ${shortHash(req.txHash)}`}
+                                  {req.status === 'APPROVED' && ' • Verified & Settled'}
                                 </p>
                               </div>
                               <div className="flex items-center gap-3">
@@ -1048,8 +1053,8 @@ export default function App() {
                           {tx.payerMessage && tx.type === 'DELEGATED_PAY' && (
                             <p className="text-xs text-emerald-700">Message: “{tx.payerMessage}”</p>
                           )}
-                          <p className="text-[10px] font-mono text-slate-400 truncate">
-                            Block #{tx.blockIndex} • Hash: {tx.txHash}
+                          <p className="text-[10px] text-emerald-700 font-medium flex items-center gap-1">
+                            <ShieldCheck className="w-3 h-3" /> Digitally Signed &amp; Verified
                           </p>
                         </div>
                         <div className="text-left sm:text-right shrink-0">
@@ -1066,7 +1071,6 @@ export default function App() {
             </div>
           )}
 
-          {tab === 'chain' && <BlockchainExplorer />}
           {tab === 'security' && (
             <SecurityProfileView user={user} onUserUpdated={(u) => setUser(u)} />
           )}
@@ -1132,6 +1136,13 @@ export default function App() {
           );
         })}
       </nav>
+
+      {/* Personal Receive QR Modal */}
+      <MyQrModal
+        open={myQrOpen}
+        user={user}
+        onClose={() => setMyQrOpen(false)}
+      />
 
       {/* QR Scanner / UPI ID Modal */}
       <QrScannerModal

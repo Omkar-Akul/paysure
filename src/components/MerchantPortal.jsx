@@ -223,8 +223,8 @@ export default function MerchantPortal({ user, transactions, liveIncomingAlert }
                       {tx.note && (
                         <p className="text-xs text-slate-700 mt-1">Note: “{tx.note}”</p>
                       )}
-                      <p className="text-[10px] font-mono text-slate-400 mt-1">
-                        Block #{tx.blockIndex} • {shortHash(tx.txHash)}
+                      <p className="text-[11px] text-emerald-700 font-medium mt-1 flex items-center gap-1">
+                        <ShieldCheck className="w-3.5 h-3.5" /> Verified Settlement
                       </p>
                     </div>
                     <div className="text-left sm:text-right">
